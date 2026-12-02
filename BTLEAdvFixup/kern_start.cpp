@@ -253,6 +253,24 @@ static bool isIntelBluetooth(void *that) {
     return deviceClass && deviceClass->unsigned32BitValue() == 0xE0;
 }
 
+static bool isMediaTekBluetooth(void *that) {
+    auto *device = static_cast<IORegistryEntry *>(that);
+    auto *vendor = OSDynamicCast(OSNumber, device->getProperty("idVendor"));
+    auto *product = OSDynamicCast(OSNumber, device->getProperty("idProduct"));
+    if (!vendor || !product)
+        return false;
+    const uint32_t vid = vendor->unsigned32BitValue();
+    const uint32_t pid = product->unsigned32BitValue();
+    if (vid == 0x0489 && pid == 0xe111)
+        return true;
+    if (vid == 0x0e8d || vid == 0x13d3) {
+        auto *deviceClass = OSDynamicCast(OSNumber, device->getProperty("bDeviceClass"));
+        const uint32_t cls = deviceClass ? deviceClass->unsigned32BitValue() : 0;
+        return cls == 0xE0 || cls == 0xEF;
+    }
+    return false;
+}
+
 static IOReturn sendExtra(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
                           const uint8_t *bytes, size_t size, uint32_t timeout) {
     auto *extra = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionOut);
@@ -317,10 +335,13 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                                        IOUSBHostCompletion *completion, uint32_t timeout) {
     uint8_t hci[32] = {};
     size_t hciLength = 0;
-    // Every USB device comes through here, so only look at the Intel Bluetooth controller.
+    // Every USB device comes through here, so only look at Intel or MediaTek Bluetooth controllers.
     // Class requests to the device carry HCI commands; bRequest isn't reliable for this.
     // HCI commands are class requests, host to device, addressed to the device (or its interface).
-    if (hciLock && (request.bmRequestType == 0x20 || request.bmRequestType == 0x21) && isIntelBluetooth(that)) {
+    const bool isCtrlHci = hciLock && (request.bmRequestType == 0x20 || request.bmRequestType == 0x21);
+    const bool intelBt = isCtrlHci && isIntelBluetooth(that);
+    const bool targetBt = intelBt || (isCtrlHci && isMediaTekBluetooth(that));
+    if (targetBt) {
         if (data) {
             hciLength = min(size_t(request.wLength), sizeof(hci));
             lilu_os_memcpy(hci, data, hciLength);
@@ -359,7 +380,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         if (advLogOn)
             advLog.onCommand(hci, hciLength, nowNanoseconds() / 1000000ULL);
         IOLockUnlock(hciLock);
-        if (lengthLock) {
+        if (intelBt && lengthLock) {
             const uint64_t now = nowNanoseconds();
             IOSimpleLockLock(lengthLock);
             remoteReads = BTLEAdv::extraRemoteReads(lengthState, hci, hciLength, now);
