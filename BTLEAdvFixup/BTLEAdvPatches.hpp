@@ -99,6 +99,16 @@ static const uint8_t extendedConnectionReplace2672[] = {
     0xbf,0x01,0x00,0x00,0x00,0x90,0x90, 0xe8,0x1f,0x3a,0xd1,0xff,
     0x48,0x8d,0x05,0xf9,0x19,0x64,0x00, 0x4c,0x8b,0x20 };
 static_assert(sizeof(extendedConnectionFind2672) == sizeof(extendedConnectionReplace2672), "patch size");
+// macOS 26.7.4 (25G429): advertising, scanning, dupFilter, advertisingSets, localKeys and irkVsc match the
+// 26.7.3 / 26.7.1 sets above. Only randomAddress (0x51568e), extendedConnection (0x5152bc), and the three
+// BT_VSC IRK wrappers (0x1e61dc / 0x1e625e / 0x1e62df -> _BCM_LEMeta{Add,Remove,Clear}Irk at 0x1a8a3a/c93/e4a)
+// have shifted relative displacements. Verified unique and single-page in installed 25G429 bluetoothd.
+static const uint8_t randomAddressFind2674[] = { 0x83,0xb8,0x34,0x03,0x00,0x00,0x03,0x77,0x2a,0x31,0xff,0xe8,0xe2,0x6a,0xce,0xff };
+static const uint8_t randomAddressReplace2674[] = { 0x83,0xb8,0x34,0x03,0x00,0x00,0x03,0x77,0x2a,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+static const uint8_t extendedConnectionFind2674[] = { 0x0f,0xb6,0xbd,0x5e,0xff,0xff,0xff,0xe8,0x6f,0x9d,0xcf,0xff };
+static const uint8_t extendedConnectionReplace2674[] = { 0xbf,0x01,0x00,0x00,0x00,0x90,0x90,0xe8,0x6f,0x9d,0xcf,0xff };
+static_assert(sizeof(randomAddressFind2674) == sizeof(randomAddressReplace2674), "patch size");
+static_assert(sizeof(extendedConnectionFind2674) == sizeof(extendedConnectionReplace2674), "patch size");
 // How many advertising sets bluetoothd uses (maxAdvHandles, copied into gNumOfAdvHandles) comes from a controller
 // query that returns 0 for chipset 0 (26.7.1: 0x100357a9c, "test r14d,r14d; je" on the chipset at +0x334). A fresh
 // bluetoothd sets up its stack while the chipset still reads 1, so it gets 4 sets. It marks the Intel controller as
@@ -149,6 +159,12 @@ static const uint8_t irkRemoveFind2673[] = { 0x48, 0x8b, 0x05, 0x34, 0x2a, 0x94,
 static const uint8_t irkRemoveReplace2673[] = { 0x48, 0x8d, 0x05, 0xaf, 0x2a, 0xfc, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x17 };
 static const uint8_t irkClearFind2673[] = { 0x48, 0x8b, 0x05, 0xbb, 0x29, 0x94, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x0c };
 static const uint8_t irkClearReplace2673[] = { 0x48, 0x8d, 0x05, 0xe5, 0x2b, 0xfc, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x0c };
+static const uint8_t irkAddFind2674[] = { 0x48, 0x8b, 0x05, 0x9d, 0x37, 0x94, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x13 };
+static const uint8_t irkAddReplace2674[] = { 0x48, 0x8d, 0x05, 0x57, 0x28, 0xfc, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x13 };
+static const uint8_t irkRemoveFind2674[] = { 0x48, 0x8b, 0x05, 0x23, 0x37, 0x94, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x17 };
+static const uint8_t irkRemoveReplace2674[] = { 0x48, 0x8d, 0x05, 0x2e, 0x2a, 0xfc, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x17 };
+static const uint8_t irkClearFind2674[] = { 0x48, 0x8b, 0x05, 0xaa, 0x36, 0x94, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x0c };
+static const uint8_t irkClearReplace2674[] = { 0x48, 0x8d, 0x05, 0x64, 0x2b, 0xfc, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x0c };
 static_assert(sizeof(irkAddFind2671) == 12 && sizeof(irkAddReplace2671) == 12, "patch size");
 // bluetoothd's VSC support table (0x1003773e0 on 26.7.1 25G241) zeroes all flags and leaves every VSC off for
 // THIRD_PARTY_DONGLE (chip id 0), so the controller wrapper (0x100378c92 -> 0x100377248) rejects VSCs 0xf1/0xf2/0xf3
@@ -530,6 +546,8 @@ static const Patch kPatches[] = {
     BTLEADV_PATCH(extendedConnectionFind2673, extendedConnectionReplace2673, false),
     BTLEADV_PATCH(scanningFind2673, scanningReplace2673, true),
     BTLEADV_PATCH(extendedConnectionFind2672, extendedConnectionReplace2672, false),
+    BTLEADV_PATCH(randomAddressFind2674, randomAddressReplace2674, false),
+    BTLEADV_PATCH(extendedConnectionFind2674, extendedConnectionReplace2674, false),
     Patch{localKeysFind, localKeysReplace, sizeof(localKeysFind), false, false, true},   // every Tahoe build
     BTLEADV_IRK(irkAddFind2671, irkAddReplace2671),
     BTLEADV_IRK(irkRemoveFind2671, irkRemoveReplace2671),
@@ -538,6 +556,9 @@ static const Patch kPatches[] = {
     BTLEADV_IRK(irkAddFind2673, irkAddReplace2673),
     BTLEADV_IRK(irkRemoveFind2673, irkRemoveReplace2673),
     BTLEADV_IRK(irkClearFind2673, irkClearReplace2673),
+    BTLEADV_IRK(irkAddFind2674, irkAddReplace2674),
+    BTLEADV_IRK(irkRemoveFind2674, irkRemoveReplace2674),
+    BTLEADV_IRK(irkClearFind2674, irkClearReplace2674),
 #elif defined(BTLEADV_SEQUOIA)
     BTLEADV_IRK(irkVscPort2Find, irkVscPort2Replace),
     BTLEADV_IRK(irkVscPort3Find, irkVscPort3Replace),
