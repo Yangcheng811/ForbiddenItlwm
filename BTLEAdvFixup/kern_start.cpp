@@ -14,6 +14,7 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
+#include <sys/random.h>
 #include <sys/vnode.h>
 #include "BTLEAdvPatches.hpp"
 #include "BTLEAdvHci.hpp"
@@ -158,7 +159,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                                        IOUSBHostCompletion *completion, uint32_t timeout);
 
 // Evidence for tests, in the I/O Registry root. Set only on rare events, in thread context.
-static uint32_t extraCommands {}, setAddresses {}, extraFailures {}, enableAddresses {};
+static uint32_t extraCommands {}, setAddresses {}, fallbackAddresses {}, extraFailures {}, enableAddresses {};
 static BTLEAdv::PrivacyStats privacyStats {};   // under hciLock
 static bool privacyChanged {};
 // -btleadvlog, or itlawdlsched with bit 2 (ForbiddenItlwm's diagnostics): advertising parameters and enables as
@@ -596,6 +597,13 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
     bool legacyScanAddress = false;
     unsigned remoteReads = 0;
     BTLEAdv::Action action {};
+    uint8_t fallbackAddr[6] = {};
+    const uint8_t *fallbackPtr = nullptr;
+    if (hciLength >= 14 && BTLEAdv::hciOpcode(hci, hciLength) == BTLEAdv::kOpExtAdvParams &&
+        (hci[13] == 1 || hci[13] == 3)) {
+        read_random(fallbackAddr, sizeof(fallbackAddr));
+        fallbackPtr = fallbackAddr;
+    }
     if (hciLength) {
         IOLockLock(hciLock);
         // A different controller than last time starts from nothing.
@@ -620,7 +628,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         legacyScanAddress = BTLEAdv::wantsLegacyScanAddress(hciState, hci, hciLength);
         BTLEAdv::notePrivacy(privacyStats, hci, hciLength);
         privacyChanged = true;
-        action = BTLEAdv::onCommand(hciState, hci, hciLength, patchScanning, patchIrkList);
+        action = BTLEAdv::onCommand(hciState, hci, hciLength, patchScanning, patchIrkList, fallbackPtr);
         if (advLogOn)
             advLog.onCommand(hci, hciLength, nowNanoseconds() / 1000000ULL);
         IOLockUnlock(hciLock);
@@ -708,8 +716,11 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         }
         if (extra == kIOReturnSuccess) {
             noteHook("BTLEAdvExtraCommands", ++extraCommands);
-            if (action.sendSetAddress)
+            if (action.sendSetAddress) {
                 noteHook("BTLEAdvSetAddresses", ++setAddresses);
+                if (action.usedFallbackAddress)
+                    noteHook("BTLEAdvFallbackAddresses", ++fallbackAddresses);
+            }
         } else {
             noteHook("BTLEAdvExtraFailures", ++extraFailures);
         }

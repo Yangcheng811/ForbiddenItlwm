@@ -38,7 +38,7 @@ inline bool wantsLegacyScanAddress(State &s, const uint8_t *hci, size_t length) 
 // kMaxBefore; beforeHandle names their sets.
 enum : unsigned { kMaxBefore = 4 };
 struct Action {
-    bool sendSetAddress, sendEventMask; uint8_t output[11]; size_t outputLength;
+    bool sendSetAddress, sendEventMask, usedFallbackAddress; uint8_t output[11]; size_t outputLength;
     uint8_t before[kMaxBefore][10]; uint8_t beforeHandle[kMaxBefore]; unsigned beforeCount;
 };
 inline void setAddressCommand(uint8_t *out, uint8_t handle, const uint8_t *address) {
@@ -49,9 +49,18 @@ inline bool same(const uint8_t *a, const uint8_t *b) {
     for (unsigned i = 0; i < 6; ++i) if (a[i] != b[i]) return false;
     return true;
 }
+inline void makeRandomStaticAddress(uint8_t out[6], const uint8_t seed[6]) {
+    for (unsigned i = 0; i < 6; ++i) out[i] = seed[i];
+    // Bluetooth 5.0 Vol 6 Part B §1.3.2.1: two MSBs = 11, lower 46 bits neither all-0 nor all-1.
+    out[5] |= 0xc0;
+    const bool allZero = (out[0] | out[1] | out[2] | out[3] | out[4] | (out[5] & 0x3f)) == 0;
+    const bool allOnes = (out[0] & out[1] & out[2] & out[3] & out[4] & (out[5] | 0xc0)) == 0xff;
+    if (allZero || allOnes) out[0] ^= 0x5a;
+}
 // hci is the whole command, opcode first. Call this for every outgoing command. The returned
 // action must be sent after the command itself, since a set exists only after 0x2036.
-inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extendedScanning, bool irkList = false) {
+inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extendedScanning, bool irkList = false,
+                        const uint8_t *fallbackRandom = nullptr) {
     Action a{};
     if (!hci || length < 3) return a;
     const uint16_t op = uint16_t(hci[0] | hci[1] << 8);
@@ -81,16 +90,30 @@ inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extend
         break;
     case kOpExtAdvParams:
         // Handle at parameter 0, Own_Address_Type at parameter 10.
+        // Both Own_Address_Type 1 (Random) and 3 (RPA or Random) require a configured set random address (0x2035);
+        // without one, BT 5.0 controllers (e.g. MT7925) reject enable with 0x12 (STATUS 718).
         if (length >= 4 && hci[3] < 32)
             s.existingSets |= 1U << hci[3];
-        if (length >= 14 && hci[13] == 1 && hci[3] < 32 && !(s.addressedSets & (1U << hci[3])) &&
-            (s.haveGeneralAddress || (s.knownSetAddresses & (1U << hci[3])))) {
-            const uint8_t *chosen = (s.knownSetAddresses & (1U << hci[3])) ? s.setAddress[hci[3]] : s.address;
-            s.addressedSets |= 1U << hci[3];
-            s.checkAtEnable |= 1U << hci[3];
-            a.sendSetAddress = true;
-            setAddressCommand(a.output, hci[3], chosen);
-            a.outputLength = 10;
+        if (length >= 14 && (hci[13] == 1 || hci[13] == 3) && hci[3] < 32 && !(s.addressedSets & (1U << hci[3]))) {
+            const uint8_t h = hci[3];
+            const uint8_t *chosen = nullptr;
+            if (s.knownSetAddresses & (1U << h)) {
+                chosen = s.setAddress[h];
+            } else if (s.haveGeneralAddress) {
+                chosen = s.address;
+            } else if (fallbackRandom) {
+                makeRandomStaticAddress(s.setAddress[h], fallbackRandom);
+                s.knownSetAddresses |= 1U << h;
+                chosen = s.setAddress[h];
+                a.usedFallbackAddress = true;
+            }
+            if (chosen) {
+                s.addressedSets |= 1U << h;
+                s.checkAtEnable |= 1U << h;
+                a.sendSetAddress = true;
+                setAddressCommand(a.output, h, chosen);
+                a.outputLength = 10;
+            }
         }
         break;
     case kOpExtAdvEnable:

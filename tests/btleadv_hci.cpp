@@ -256,5 +256,34 @@ int main(){
         notePrivacy(p, conn, 8);                                      // too short: ignored
         assert(p.connects[0] == 1);
     }
+    {   // Cold-boot fallback random static address & Own_Address_Type 3 (RPA or Random).
+        State cb{};
+        uint8_t p[28];
+        const uint8_t seed0[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};   // degenerate all-zero seed
+        const uint8_t seed2[6] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0x1b};
+        // Handle 0 with Own_Address_Type=1 before any 0x2005/0x2035 gets a valid random static address.
+        params(p, 0, 1);
+        auto a0 = onCommand(cb, p, 28, true, false, seed0);
+        assert(a0.sendSetAddress && a0.usedFallbackAddress && a0.output[3] == 0);
+        assert((a0.output[9] & 0xc0) == 0xc0 && a0.output[4] == 0x5a);
+        assert(!cb.haveGeneralAddress && (cb.checkAtEnable & (1U << 0)));
+        // Handle 2 with Own_Address_Type=3 gets its own distinct random static address (never leaks handle 0's).
+        params(p, 2, 3);
+        auto a2 = onCommand(cb, p, 28, true, false, seed2);
+        assert(a2.sendSetAddress && a2.usedFallbackAddress && a2.output[3] == 2);
+        assert((a2.output[9] & 0xc0) == 0xc0 && a2.output[4] == 0x12);
+        assert(memcmp(a0.output + 4, a2.output + 4, 6) != 0);
+        // Enable re-sends both handles' addresses ahead of 0x2039.
+        uint8_t en[13] = {0x39, 0x20, 10, 1, 2, 0, 0, 0, 0, 2, 0, 0, 0};
+        auto ae = onCommand(cb, en, sizeof(en), true);
+        assert(ae.beforeCount == 2 && ae.beforeHandle[0] == 0 && ae.beforeHandle[1] == 2);
+        assert(!memcmp(ae.before[0] + 4, a0.output + 4, 6) && !memcmp(ae.before[1] + 4, a2.output + 4, 6));
+        // Later bluetoothd 0x2035 overwrites the fallback cleanly.
+        const uint8_t real2[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x55};
+        uint8_t sa[10] = {0x35, 0x20, 7, 2};
+        memcpy(sa + 4, real2, 6);
+        onCommand(cb, sa, sizeof(sa), true);
+        assert(!memcmp(cb.setAddress[2], real2, 6));
+    }
     puts("BTLEAdvFixup HCI decisions: passed (host only)");
 }
