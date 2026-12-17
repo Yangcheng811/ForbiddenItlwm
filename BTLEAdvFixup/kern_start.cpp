@@ -134,7 +134,45 @@ static constexpr uint32_t kExtraTimeoutMS = 1000;
 static mach_vm_address_t orig_pipe_io {};
 static mach_vm_address_t orig_init_pipe {};
 static mach_vm_address_t orig_init_pipe_config {};
-static void *interruptPipe {};
+// Multiple USB clients can open the Bluetooth controller's interrupt IN endpoint (e.g. WTLWirelessBt
+// firmware loader, bluetoothd, and Logitech G HUB's lghub_agent on MT7925). Track a small set of active
+// target interrupt pipes instead of a single pointer so a secondary client never clobbers bluetoothd's pipe.
+static constexpr size_t kMaxInterruptPipes = 16;
+static void *interruptPipes[kMaxInterruptPipes] {};
+static size_t interruptPipeNext {};
+
+static bool isTrackedInterruptPipe(void *pipe) {
+    if (!pipe)
+        return false;
+    for (size_t i = 0; i < kMaxInterruptPipes; ++i) {
+        if (__atomic_load_n(&interruptPipes[i], __ATOMIC_ACQUIRE) == pipe)
+            return true;
+    }
+    return false;
+}
+
+static void trackInterruptPipeLocked(void *pipe, bool add) {
+    if (!pipe)
+        return;
+    size_t existing = kMaxInterruptPipes;
+    size_t empty = kMaxInterruptPipes;
+    for (size_t i = 0; i < kMaxInterruptPipes; ++i) {
+        void *cur = __atomic_load_n(&interruptPipes[i], __ATOMIC_RELAXED);
+        if (cur == pipe)
+            existing = i;
+        else if (!cur && empty == kMaxInterruptPipes)
+            empty = i;
+    }
+    if (!add) {
+        if (existing < kMaxInterruptPipes)
+            __atomic_store_n(&interruptPipes[existing], nullptr, __ATOMIC_RELEASE);
+        return;
+    }
+    if (existing < kMaxInterruptPipes)
+        return;
+    const size_t slot = empty < kMaxInterruptPipes ? empty : (interruptPipeNext++ % kMaxInterruptPipes);
+    __atomic_store_n(&interruptPipes[slot], pipe, __ATOMIC_RELEASE);
+}
 // Written when a command goes out (any thread) and read when an interrupt read is submitted or completes
 // (the USB workloop). lengthLock is a spinlock held only around the table itself: never across a USB
 // call, an allocation or a registry write. Taken after hciLock when both are needed, never before.
@@ -729,17 +767,22 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
 }
 
 // The controller's events arrive on its interrupt IN pipe, and only the pipe object can be used
-// to wrap them, so it's remembered when it's created. Anything else on the bus is left alone.
+// to wrap them, so it's remembered when it's created. Any non-target pipe reusing a freed pipe
+// address evicts that address from the table.
 static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor const *descriptor, IOUSBHostDevice *device) {
-    if (!descriptor || !device || !isTargetBluetooth(device))
-        return;
     // The endpoint is picked apart by hand: StandardUSB::getEndpointType/getEndpointDirection are
     // exports of IOUSBHostFamily, and OpenCore's prelinker resolves them to 0 (RIP-relative
     // overflow), which makes injection fail. The descriptor is the 7-byte USB layout:
     // bEndpointAddress (offset 2, bit 7 = direction in), bmAttributes (offset 3, bits 0-1 = type).
-    auto *bytes = reinterpret_cast<const uint8_t *>(descriptor);
-    if (bytes[2] & 0x80 && (bytes[3] & 0x03) == 0x03) {
-        interruptPipe = that;
+    const auto *bytes = reinterpret_cast<const uint8_t *>(descriptor);
+    const bool match = descriptor && device && isTargetBluetooth(device) &&
+        (bytes[2] & 0x80) && (bytes[3] & 0x03) == 0x03;
+    if (lengthLock) {
+        IOSimpleLockLock(lengthLock);
+        trackInterruptPipeLocked(that, match);
+        IOSimpleLockUnlock(lengthLock);
+    }
+    if (match) {
         // Shows in reports that the fix has a pipe to work with (#71).
         noteHook("BTLEAdvEventPipes", bumpCounter(eventPipes));
     }
@@ -896,7 +939,7 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
                                 IOUSBHostCompletion *completion, uint32_t completionTimeoutMs) {
     bool lengthWrapped = false;
     bool wrap = false;
-    if (completion && dataBuffer && lengthLock && that == interruptPipe) {
+    if (completion && dataBuffer && lengthLock && isTrackedInterruptPipe(that)) {
         const uint64_t now = nowNanoseconds();
         const size_t bufferLength = dataBuffer->getLength();
         IOSimpleLockLock(lengthLock);
