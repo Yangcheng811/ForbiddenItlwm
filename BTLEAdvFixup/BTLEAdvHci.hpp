@@ -5,8 +5,10 @@
 namespace BTLEAdv {
 enum : uint16_t {
     kOpReset = 0x0c03, kOpLeEventMask = 0x2001, kOpLeRandomAddress = 0x2005,
+    kOpLeScanEnable = 0x200c,
     kOpSetRandomAddress = 0x2035, kOpExtAdvParams = 0x2036,
     kOpRemoveSet = 0x203c, kOpClearSets = 0x203d, kOpExtAdvEnable = 0x2039,
+    kOpExtScanParams = 0x2041, kOpExtScanEnable = 0x2042,
 };
 // IntelBTPatcher sends this fixed address before the first legacy scan, to work around a
 // bluetoothd bug. Lilu panics if a second plugin hooks the same function as IntelBTPatcher,
@@ -20,11 +22,23 @@ static const uint8_t kFixedPatcherAddress[6] = {0x94,0x50,0x64,0xd0,0x78,0x6b};
 // sent; the controller's answer to that send isn't seen here (a USB success isn't an accepted command), and
 // bluetoothd may enable the set before it lands, so the address goes again right before the set's first
 // enable (#102). bluetoothd's own 0x2035 for a set that exists clears it.
+struct ActiveAdvSet {
+    uint16_t duration;
+    uint8_t maxEvents;
+};
 struct State {
     uint8_t address[6]; bool haveAddress; bool haveGeneralAddress;
     uint32_t addressedSets; bool legacyAddressSent;
     uint8_t setAddress[32][6]; uint32_t knownSetAddresses;
     uint32_t existingSets, checkAtEnable;
+    // Active LE scan & extended advertising state (for spec-compliant IRK resolving-list pause/resume on MT7925).
+    bool extScanEnabled;
+    uint8_t lastExtScanCmd[9];
+    bool legacyScanEnabled;
+    uint8_t lastLegacyScanCmd[5];
+    bool mtkScanResumed;
+    uint32_t extAdvActiveMask;
+    ActiveAdvSet extAdvSets[32];
 };
 enum : uint16_t { kOpLeScanParams = 0x200b };
 // True once per controller start, before the first legacy scan parameters command.
@@ -119,6 +133,28 @@ inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extend
     case kOpExtAdvEnable:
         // Enable, Number_of_Sets, then per set: handle, duration (2), max events. A set this kext addressed
         // gets its address again once, ahead of the enable, so it's in place whatever became of the first send.
+        if (length >= 5) {
+            const uint8_t enable = hci[3];
+            const unsigned sets = hci[4];
+            if (enable == 0 && sets == 0) {
+                s.extAdvActiveMask = 0;
+            } else {
+                for (unsigned i = 0; i < sets && 5 + 4 * i < length; ++i) {
+                    const uint8_t h = hci[5 + 4 * i];
+                    if (h >= 32)
+                        continue;
+                    if (enable == 1) {
+                        s.extAdvActiveMask |= 1U << h;
+                        if (8 + 4 * i < length) {
+                            s.extAdvSets[h].duration = uint16_t(hci[6 + 4 * i] | (hci[7 + 4 * i] << 8));
+                            s.extAdvSets[h].maxEvents = hci[8 + 4 * i];
+                        }
+                    } else {
+                        s.extAdvActiveMask &= ~(1U << h);
+                    }
+                }
+            }
+        }
         if (length >= 5 && hci[3] == 1) {
             const unsigned sets = hci[4];
             for (unsigned i = 0; i < sets && 5 + 4 * i < length && a.beforeCount < kMaxBefore; ++i) {
@@ -134,6 +170,32 @@ inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extend
             }
         }
         break;
+    case kOpExtScanParams:
+        s.extScanEnabled = false;
+        break;
+    case kOpLeScanParams:
+        s.legacyScanEnabled = false;
+        break;
+    case kOpExtScanEnable:
+        if (length >= 9) {
+            s.extScanEnabled = (hci[3] == 1);
+            if (s.extScanEnabled) {
+                for (unsigned i = 0; i < 9; ++i) s.lastExtScanCmd[i] = hci[i];
+            } else {
+                s.mtkScanResumed = false;
+            }
+        }
+        break;
+    case kOpLeScanEnable:
+        if (length >= 5) {
+            s.legacyScanEnabled = (hci[3] == 1);
+            if (s.legacyScanEnabled) {
+                for (unsigned i = 0; i < 5; ++i) s.lastLegacyScanCmd[i] = hci[i];
+            } else {
+                s.mtkScanResumed = false;
+            }
+        }
+        break;
     case kOpRemoveSet:
         // A removed set forgets its address too: a set made later with the same handle must not be
         // given an address from before bluetoothd rotated it.
@@ -142,6 +204,7 @@ inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extend
             s.knownSetAddresses &= ~(1U << hci[3]);
             s.existingSets &= ~(1U << hci[3]);
             s.checkAtEnable &= ~(1U << hci[3]);
+            s.extAdvActiveMask &= ~(1U << hci[3]);
             for (unsigned i = 0; i < 6; ++i) s.setAddress[hci[3]][i] = 0;
             // Without a general address, the fallback came from a set: forget it with the set, so a
             // re-created set can't get the removed set's address (audit P-R07).
@@ -154,6 +217,7 @@ inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extend
         s.knownSetAddresses = 0;
         s.existingSets = 0;
         s.checkAtEnable = 0;
+        s.extAdvActiveMask = 0;
         for (auto &address : s.setAddress)
             for (unsigned i = 0; i < 6; ++i) address[i] = 0;
         if (!s.haveGeneralAddress)      // audit P-R07
@@ -232,8 +296,10 @@ enum : size_t { kPhyUpdateEventLength = 8, kDataLengthEventLength = 13 };
 enum : unsigned { kDataLengthLinks = 8 };
 // At most this many interrupt reads are wrapped per round, whatever else happens (PR #61): a round that
 // never matches can't keep every read of the controller's event pipe wrapped until it expires.
-enum : uint32_t { kMaxWrappedReads = 24 };
-enum : uint64_t { kDataLengthExpiryNs = 2000000000ULL };
+// Keep the budget and expiry generous enough for -btleadvnodupfilter scan traffic and MT7925's ~600 ms
+// LE Read Remote Features round-trip so the 2nd duplicate (LE Data Length Change) is never aborted early.
+enum : uint32_t { kMaxWrappedReads = 512 };
+enum : uint64_t { kDataLengthExpiryNs = 5000000000ULL };
 struct DataLengthLink {
     uint16_t handle;       // 12-bit connection handle
     uint8_t stage;         // 0: the real completion, 1: fake PHY update, 2: fake data length
@@ -339,11 +405,39 @@ inline void forgetRemoteRead(DataLengthState &s, const uint8_t *hci, size_t leng
         *l = DataLengthLink{};
 }
 // Rewrites one incoming event in place and returns its new size. Everything except a duplicate
-// LE Read Remote Features Complete for a link that is waiting passes through untouched; the first of
-// that link's two duplicates becomes PHY Update Complete, the second LE Data Length Change, as in
-// IntelBTPatcher.
-inline size_t rewriteEvent(DataLengthState &s, uint8_t *event, size_t length) {
-    if (!event || length < 6 || event[0] != kEvtLeMeta || event[2] != kLeMetaReadRemoteFeaturesComplete)
+// LE Read Remote Features Complete (or the 0x1003 Read Local Supported Features probe used on MT7925
+// when the controller drops a 3rd back-to-back 0x2016) for a link that is waiting passes through
+// untouched; the first duplicate becomes PHY Update Complete, the second LE Data Length Change.
+inline bool dataLengthStage2Pending(const DataLengthState &s) {
+    for (auto &l : s.links)
+        if (l.outstanding && l.stage == 2)
+            return true;
+    return false;
+}
+inline size_t rewriteEvent(DataLengthState &s, uint8_t *event, size_t length, bool *enteredStage2 = nullptr) {
+    if (enteredStage2)
+        *enteredStage2 = false;
+    if (!event || length < 6)
+        return length;
+    // MT7925 fallback: 14-byte Command Complete for 0x1003 (HCI_Read_Local_Supported_Features)
+    // triggered 15 ms after PHY Update Complete becomes LE Data Length Change (13 bytes).
+    if (event[0] == 0x0e && length >= kDataLengthEventLength &&
+        uint16_t(event[3] | event[4] << 8) == 0x1003) {
+        for (auto &l : s.links) {
+            if (l.outstanding && l.stage == 2) {
+                const uint8_t handleLow = uint8_t(l.handle & 0xff);
+                const uint8_t handleHigh = uint8_t((l.handle >> 8) & 0x0f);
+                const uint8_t fake[kDataLengthEventLength] = {kEvtLeMeta, 11, 0x07, handleLow, handleHigh,
+                                                              0x1b, 0x00, 0x48, 0x01, 0x1b, 0x00, 0x48, 0x01};
+                for (unsigned i = 0; i < kDataLengthEventLength; ++i)
+                    event[i] = fake[i];
+                l = DataLengthLink{};
+                return kDataLengthEventLength;
+            }
+        }
+        return length;
+    }
+    if (event[0] != kEvtLeMeta || event[2] != kLeMetaReadRemoteFeaturesComplete)
         return length;
     const uint8_t handleLow = event[4], handleHigh = event[5];
     DataLengthLink *l = findLink(s, dataLengthHandle(handleLow, handleHigh));
@@ -361,6 +455,8 @@ inline size_t rewriteEvent(DataLengthState &s, uint8_t *event, size_t length) {
         l->stage = 2;
         if (!--l->outstanding)
             *l = DataLengthLink{};
+        else if (enteredStage2)
+            *enteredStage2 = true;
         return kPhyUpdateEventLength;
     }
     // A Data Length Change has no status byte, so the handle moves to parameter 0.

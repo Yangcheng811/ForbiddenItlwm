@@ -180,6 +180,10 @@ static void trackInterruptPipeLocked(void *pipe, bool add) {
 static BTLEAdv::DataLengthState lengthState {};
 static IOSimpleLock *lengthLock {};
 static uint32_t lengthRewrites {}, lengthFailures {}, lengthExpiredSeen {}, lengthAbortsSeen {};
+static thread_call_t dataLengthCall {};
+static void *mtkDataLengthDev {};
+static IOService *mtkDataLengthProv {};
+static StandardUSB::DeviceRequest mtkDataLengthReq {};
 static uint32_t bumpCounter(uint32_t &counter) { return __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED); }
 static uint64_t nowNanoseconds() {
     uint64_t now = 0;
@@ -368,6 +372,33 @@ static IOReturn sendExtra(void *that, IOService *provider, const StandardUSB::De
     return result;
 }
 
+static void triggerMtkDataLength(thread_call_param_t, thread_call_param_t) {
+    if (!hciLock || !lengthLock)
+        return;
+    bool pending = false;
+    IOSimpleLockLock(lengthLock);
+    pending = BTLEAdv::dataLengthStage2Pending(lengthState);
+    IOSimpleLockUnlock(lengthLock);
+    if (!pending)
+        return;
+    void *dev = nullptr;
+    IOService *prov = nullptr;
+    StandardUSB::DeviceRequest req {};
+    IOLockLock(hciLock);
+    if (mtkDataLengthDev && mtkDataLengthDev == hciOwner) {
+        dev = mtkDataLengthDev;
+        prov = mtkDataLengthProv;
+        req = mtkDataLengthReq;
+    }
+    IOLockUnlock(hciLock);
+    if (!dev || !prov)
+        return;
+    // 0x1003 HCI_Read_Local_Supported_Features: pure read-only command whose 14-byte Command Complete
+    // arrives in ~1 ms and is rewritten by rewriteEvent() into the 13-byte LE Data Length Change event.
+    static const uint8_t kReadLocalFeatures[3] = {0x03, 0x10, 0x00};
+    (void)sendExtra(dev, prov, req, kReadLocalFeatures, sizeof(kReadLocalFeatures), kExtraTimeoutMS);
+}
+
 // Per set: requested interval range (ms), primary channel map (bits 37/38/39), TX power (dBm, 127 = no preference),
 // primary PHY, enabled now, enable/disable counts. Then the last 16 commands: uptime ms, P (parameters: max interval
 // ms, channels, TX power) or E/D (enable/disable, handle 255 = all sets, duration in 10 ms units).
@@ -435,20 +466,51 @@ static void irkMarkerDone(void *owner, void *, IOReturn status, uint32_t bytesTr
 
 static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                    IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
-                                   uint32_t timeout, const uint8_t *hci, size_t hciLength) {
+                                   uint32_t timeout, const uint8_t *hci, size_t hciLength, bool mtkBt) {
     const BTLEAdv::IrkTranslation t = BTLEAdv::translateIrkCommand(hci, hciLength);
+    // On MediaTek MT7925, the firmware strictly enforces Bluetooth Core Spec Vol 4 Part E §7.8.38-40/44/77:
+    // LE Add/Remove/Clear Resolving List (0x2027/0x2028/0x2029), LE Set Privacy Mode (0x204e), and LE Set
+    // Address Resolution Enable (0x202d) all fail with 0x0C (Command Disallowed) if LE scanning or extended
+    // advertising is active. Snapshot active scan/adv state so we can pause them around the IRK update and
+    // restore them immediately afterwards, finishing with the 0x1001 marker in orig_device_request.
+    bool savedExtScan = false, savedLegacyScan = false;
+    uint8_t savedExtScanCmd[9] = {};
+    uint8_t savedLegacyScanCmd[5] = {};
+    uint32_t savedAdvMask = 0;
+    BTLEAdv::ActiveAdvSet savedAdvSets[32] = {};
+    if (mtkBt && (t.kind == BTLEAdv::kIrkAdd || t.kind == BTLEAdv::kIrkRemove || t.kind == BTLEAdv::kIrkClear)) {
+        IOLockLock(hciLock);
+        if (hciOwner == that) {
+            savedExtScan = hciState.extScanEnabled;
+            if (savedExtScan)
+                lilu_os_memcpy(savedExtScanCmd, hciState.lastExtScanCmd, sizeof(savedExtScanCmd));
+            savedLegacyScan = hciState.legacyScanEnabled;
+            if (savedLegacyScan)
+                lilu_os_memcpy(savedLegacyScanCmd, hciState.lastLegacyScanCmd, sizeof(savedLegacyScanCmd));
+            savedAdvMask = hciState.extAdvActiveMask;
+            if (savedAdvMask)
+                lilu_os_memcpy(savedAdvSets, hciState.extAdvSets, sizeof(savedAdvSets));
+        }
+        IOLockUnlock(hciLock);
+    }
+    const bool wasResolutionOn = __atomic_load_n(&irkResolutionOn, __ATOMIC_RELAXED);
+    const bool mtkPause = mtkBt && (savedExtScan || savedLegacyScan || savedAdvMask != 0);
     // Carry the last real command in bluetoothd's own request so its Command Complete can be rewritten into
     // 0xFCE9's. This caps the burst at <= 3 commands on the first add (0x2027, 0x204e, 0x202d), 2 on later adds
     // (0x2027, 0x204e), and 1 on remove/clear (0x2028/0x2029), avoiding Intel AX201's 3-command EP0 burst limit
     // (a 4th back-to-back 0x1001 marker is silently dropped by the controller, causing BD_VSC_LE_META_ADD_IRK_TO_LIST
     // to time out).
-    const bool wantResolution = t.kind == BTLEAdv::kIrkAdd && !__atomic_load_n(&irkResolutionOn, __ATOMIC_RELAXED);
+    const bool wantResolution = t.kind == BTLEAdv::kIrkAdd && !wasResolutionOn;
     const uint8_t *finalCmd = BTLEAdv::kIrkMarker;
     size_t finalLen = sizeof(BTLEAdv::kIrkMarker);
     uint16_t expectedOp = BTLEAdv::kOpReadLocalVersion;
     bool waitForCommand = false;
     bool useOwnStatus = false;
-    if (t.kind == BTLEAdv::kIrkAdd) {
+    if (mtkPause) {
+        // Pause -> IRK op -> Resume all run via sendExtra(); orig_device_request carries 0x1001 as the final
+        // marker whose completion is rewritten into 0xFCE9 with the status captured from 0x2027/0x2028/0x2029.
+        waitForCommand = true;
+    } else if (t.kind == BTLEAdv::kIrkAdd) {
         waitForCommand = true;
         if (wantResolution) {
             finalCmd = BTLEAdv::kIrkEnable;
@@ -498,7 +560,107 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
         return kIOReturnNoResources;
     }
     bool fallbackMarker = false;
-    if (t.kind == BTLEAdv::kIrkAdd) {
+    if (mtkPause) {
+        // 1. Pause active LE scanning, extended advertising, and address resolution.
+        if (savedExtScan) {
+            static const uint8_t kStopExtScan[9] = {0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+            (void)sendExtra(that, provider, request, kStopExtScan, sizeof(kStopExtScan), timeout);
+        }
+        if (savedLegacyScan) {
+            static const uint8_t kStopLegacyScan[5] = {0x0c, 0x20, 0x02, 0x00, 0x00};
+            (void)sendExtra(that, provider, request, kStopLegacyScan, sizeof(kStopLegacyScan), timeout);
+        }
+        if (savedAdvMask) {
+            static const uint8_t kStopAllExtAdv[5] = {0x39, 0x20, 0x02, 0x00, 0x00};
+            (void)sendExtra(that, provider, request, kStopAllExtAdv, sizeof(kStopAllExtAdv), timeout);
+        }
+        if (wasResolutionOn) {
+            static const uint8_t kDisableRes[4] = {uint8_t(BTLEAdv::kOpResolutionEnable & 0xff),
+                                                   uint8_t(BTLEAdv::kOpResolutionEnable >> 8), 1, 0};
+            (void)sendExtra(that, provider, request, kDisableRes, sizeof(kDisableRes), timeout);
+        }
+        IOSleep(2);
+        // 2. Execute the resolving-list command(s) while idle.
+        const IOReturn sent = sendExtra(that, provider, request, t.command, t.length, timeout);
+        if (sent != kIOReturnSuccess) {
+            noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+            IOSimpleLockLock(lengthLock);
+            BTLEAdv::settleIrkMarker(irkQueue, slot, 0x1f, BTLEAdv::kOpReadLocalVersion);
+            IOSimpleLockUnlock(lengthLock);
+        } else {
+            if (t.kind == BTLEAdv::kIrkAdd) {
+                noteHook("BTLEAdvIrkAdds", bumpCounter(irkAdds));
+                if (t.privacyLength) {
+                    if (sendExtra(that, provider, request, t.privacyCommand, t.privacyLength, timeout) == kIOReturnSuccess)
+                        noteHook("BTLEAdvIrkPrivacySent", bumpCounter(irkPrivacySent));
+                    else
+                        noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+                }
+            } else if (t.kind == BTLEAdv::kIrkRemove) {
+                noteHook("BTLEAdvIrkRemoves", bumpCounter(irkRemoves));
+            } else if (t.kind == BTLEAdv::kIrkClear) {
+                noteHook("BTLEAdvIrkClears", bumpCounter(irkClears));
+            }
+        }
+        IOSleep(2);
+        // 3. Re-enable address resolution (unless cleared), then restore extended advertising and scanning
+        // ONLY if bluetoothd still wants them active (re-checked under hciLock to prevent racing 0x2042 0x00).
+        const bool wantResAfter = (t.kind == BTLEAdv::kIrkAdd && sent == kIOReturnSuccess) ||
+                                  (wasResolutionOn && t.kind != BTLEAdv::kIrkClear);
+        if (wantResAfter) {
+            __atomic_store_n(&irkResolutionOn, true, __ATOMIC_RELAXED);
+            if (sendExtra(that, provider, request, BTLEAdv::kIrkEnable, sizeof(BTLEAdv::kIrkEnable), timeout) == kIOReturnSuccess)
+                noteHook("BTLEAdvIrkResolutionSent", bumpCounter(irkResolutionSent));
+            else
+                __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+        } else if (t.kind == BTLEAdv::kIrkClear) {
+            __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+        }
+        bool stillExtScan = false, stillLegacyScan = false;
+        uint32_t stillAdvMask = 0;
+        IOLockLock(hciLock);
+        if (hciOwner == that) {
+            stillExtScan = savedExtScan && hciState.extScanEnabled;
+            if (stillExtScan) {
+                lilu_os_memcpy(savedExtScanCmd, hciState.lastExtScanCmd, sizeof(savedExtScanCmd));
+                hciState.mtkScanResumed = true;
+            }
+            stillLegacyScan = savedLegacyScan && hciState.legacyScanEnabled;
+            if (stillLegacyScan) {
+                lilu_os_memcpy(savedLegacyScanCmd, hciState.lastLegacyScanCmd, sizeof(savedLegacyScanCmd));
+                hciState.mtkScanResumed = true;
+            }
+            stillAdvMask = savedAdvMask & hciState.extAdvActiveMask;
+        }
+        IOLockUnlock(hciLock);
+        if (stillAdvMask) {
+            uint8_t resumeAdv[5 + 4 * 16] = {};
+            uint8_t nSets = 0;
+            for (unsigned h = 0; h < 32 && nSets < 16; ++h) {
+                if (!(stillAdvMask & (1U << h)))
+                    continue;
+                const size_t off = 5 + 4 * size_t(nSets);
+                resumeAdv[off] = uint8_t(h);
+                resumeAdv[off + 1] = uint8_t(savedAdvSets[h].duration & 0xff);
+                resumeAdv[off + 2] = uint8_t(savedAdvSets[h].duration >> 8);
+                resumeAdv[off + 3] = savedAdvSets[h].maxEvents;
+                ++nSets;
+            }
+            if (nSets) {
+                resumeAdv[0] = 0x39;
+                resumeAdv[1] = 0x20;
+                resumeAdv[2] = uint8_t(2 + 4 * nSets);
+                resumeAdv[3] = 0x01;
+                resumeAdv[4] = nSets;
+                (void)sendExtra(that, provider, request, resumeAdv, 5 + 4 * size_t(nSets), timeout);
+            }
+        }
+        if (stillExtScan)
+            (void)sendExtra(that, provider, request, savedExtScanCmd, sizeof(savedExtScanCmd), timeout);
+        if (stillLegacyScan)
+            (void)sendExtra(that, provider, request, savedLegacyScanCmd, sizeof(savedLegacyScanCmd), timeout);
+        IOSleep(2);
+    } else if (t.kind == BTLEAdv::kIrkAdd) {
         const IOReturn sent = sendExtra(that, provider, request, t.command, t.length, timeout);
         if (sent != kIOReturnSuccess) {
             noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
@@ -530,7 +692,7 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
     }
     // Mark resolution enabled before submitting 0x202d so an early refusal completion (irkRes > 0) can clear it
     // without being overwritten when orig_device_request returns.
-    const bool sendingResolution = wantResolution && !fallbackMarker;
+    const bool sendingResolution = !mtkPause && wantResolution && !fallbackMarker;
     if (sendingResolution)
         __atomic_store_n(&irkResolutionOn, true, __ATOMIC_RELAXED);
     StandardUSB::DeviceRequest markerRequest = request;
@@ -565,7 +727,7 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
             irkMarkerSinceNs = 0;
         IOSimpleLockUnlock(lengthLock);
         noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
-    } else if (!fallbackMarker) {
+    } else if (!fallbackMarker && !mtkPause) {
         if (t.kind == BTLEAdv::kIrkAdd) {
             if (sendingResolution)
                 noteHook("BTLEAdvIrkResolutionSent", bumpCounter(irkResolutionSent));
@@ -630,9 +792,11 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         }
         if (op == BTLEAdv::kOpVendorLeMeta)
             return sendIrkTranslation(that, provider, request, data, descriptor, length, completion, timeout, hci,
-                                      hciLength);
+                                      hciLength, !intelBt);
     }
     bool legacyScanAddress = false;
+    bool mtkStopExtScanBefore = false;
+    bool mtkStopLegacyScanBefore = false;
     unsigned remoteReads = 0;
     BTLEAdv::Action action {};
     uint8_t fallbackAddr[6] = {};
@@ -663,6 +827,19 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 IOSimpleLockUnlock(lengthLock);
             }
         }
+        if (targetBt && !intelBt && hciLength >= 3) {
+            const uint16_t scanOp = BTLEAdv::hciOpcode(hci, hciLength);
+            // Bluetooth Core Spec Vol 4 Part E §7.8.64/§7.8.10: Set Scan Parameters fails with 0x0C
+            // (STATUS 712, permanently stalling bluetoothd's LeObserver) if scanning is still enabled in the
+            // controller. Guard against any scan-resume race or timed-scan desync by stopping scan first.
+            if (scanOp == BTLEAdv::kOpExtScanParams && (hciState.extScanEnabled || hciState.mtkScanResumed)) {
+                mtkStopExtScanBefore = true;
+                hciState.mtkScanResumed = false;
+            } else if (scanOp == BTLEAdv::kOpLeScanParams && (hciState.legacyScanEnabled || hciState.mtkScanResumed)) {
+                mtkStopLegacyScanBefore = true;
+                hciState.mtkScanResumed = false;
+            }
+        }
         legacyScanAddress = BTLEAdv::wantsLegacyScanAddress(hciState, hci, hciLength);
         BTLEAdv::notePrivacy(privacyStats, hci, hciLength);
         privacyChanged = true;
@@ -670,11 +847,23 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         if (advLogOn)
             advLog.onCommand(hci, hciLength, nowNanoseconds() / 1000000ULL);
         IOLockUnlock(hciLock);
-        if (intelBt && lengthLock) {
+        if (targetBt && lengthLock) {
             const uint64_t now = nowNanoseconds();
             IOSimpleLockLock(lengthLock);
             remoteReads = BTLEAdv::extraRemoteReads(lengthState, hci, hciLength, now);
             IOSimpleLockUnlock(lengthLock);
+            if (remoteReads && !intelBt) {
+                // MT7925 drops a 3rd back-to-back 0x2016; send 1 extra 0x2016 (for PHY Update Complete)
+                // and let triggerMtkDataLength() send 0x1003 15 ms later for LE Data Length Change.
+                remoteReads = 1;
+                IOLockLock(hciLock);
+                if (hciOwner == that) {
+                    mtkDataLengthDev = that;
+                    mtkDataLengthProv = provider;
+                    mtkDataLengthReq = request;
+                }
+                IOLockUnlock(hciLock);
+            }
         }
     }
     if (completion && (remoteReads || legacyScanAddress || action.sendSetAddress || action.sendEventMask ||
@@ -690,6 +879,16 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             IOSimpleLockUnlock(lengthLock);
             noteHook("BTLEAdvLengthFailures", bumpCounter(lengthFailures));
         }
+    }
+    if (mtkStopExtScanBefore) {
+        static const uint8_t kStopExtScan[9] = {0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        (void)sendExtra(that, provider, request, kStopExtScan, sizeof(kStopExtScan), timeout);
+        IOSleep(2);
+    }
+    if (mtkStopLegacyScanBefore) {
+        static const uint8_t kStopLegacyScan[5] = {0x0c, 0x20, 0x02, 0x00, 0x00};
+        (void)sendExtra(that, provider, request, kStopLegacyScan, sizeof(kStopLegacyScan), timeout);
+        IOSleep(2);
     }
     if (legacyScanAddress) {
         // IntelBTPatcher's workaround, sent before the scan command like the original.
@@ -830,9 +1029,15 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     // looks at the event while one of its commands waits (BTLEAdv::irkWantsEvents, #62). Otherwise, unless the
     // LE Data Length fix asked for this read, it passes through untouched: no prepare(), no copy, no lock held longer.
     bool look = delayed->lengthWrapped;
-    if (!look && patchIrkList && status == kIOReturnSuccess && lengthLock) {
+    bool checkLength = delayed->lengthWrapped;
+    if (!look && status == kIOReturnSuccess && lengthLock) {
         IOSimpleLockLock(lengthLock);
-        look = BTLEAdv::irkWantsEvents(irkQueue);
+        if (patchIrkList && BTLEAdv::irkWantsEvents(irkQueue))
+            look = true;
+        if (BTLEAdv::dataLengthPending(lengthState)) {
+            look = true;
+            checkLength = true;
+        }
         IOSimpleLockUnlock(lengthLock);
     }
     if (!look) {
@@ -881,9 +1086,15 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 irkRefused = irkQueue.refused;
                 irkMissed = irkQueue.missed;
             }
-            if (!irkRewrote && delayed->lengthWrapped)
-                rewritten = BTLEAdv::rewriteEvent(lengthState, event, size);
+            bool enteredStage2 = false;
+            if (!irkRewrote && checkLength)
+                rewritten = BTLEAdv::rewriteEvent(lengthState, event, size, &enteredStage2);
             IOSimpleLockUnlock(lengthLock);
+            if (enteredStage2 && dataLengthCall) {
+                uint64_t deadline = 0;
+                clock_interval_to_deadline(15, kMillisecondScale, &deadline);
+                thread_call_enter_delayed(dataLengthCall, deadline);
+            }
             if (irkRewrote) {
                 noteHook("BTLEAdvIrkMarkersRewritten", bumpCounter(irkMarkersRewritten));
                 // Answers bluetoothd got that weren't success, and markers answered before their command's own
@@ -1138,6 +1349,8 @@ PluginConfiguration ADDPR(config) {
             });
         hciLock = IOLockAlloc();
         lengthLock = IOSimpleLockAlloc();
+        if (lengthLock)
+            dataLengthCall = thread_call_allocate(triggerMtkDataLength, nullptr);
         if (!lengthLock)
             SYSLOG("btleadv", "no lock for the data length fix, it stays off");
         lilu.onKextLoadForce(&usbHostInfo, 1, [](void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
