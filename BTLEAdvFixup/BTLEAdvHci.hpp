@@ -5,10 +5,10 @@
 namespace BTLEAdv {
 enum : uint16_t {
     kOpReset = 0x0c03, kOpLeEventMask = 0x2001, kOpLeRandomAddress = 0x2005,
-    kOpLeScanEnable = 0x200c,
+    kOpLeScanEnable = 0x200c, kOpLeCreateConn = 0x200d, kOpLeCreateConnCancel = 0x200e,
     kOpSetRandomAddress = 0x2035, kOpExtAdvParams = 0x2036,
     kOpRemoveSet = 0x203c, kOpClearSets = 0x203d, kOpExtAdvEnable = 0x2039,
-    kOpExtScanParams = 0x2041, kOpExtScanEnable = 0x2042,
+    kOpExtScanParams = 0x2041, kOpExtScanEnable = 0x2042, kOpLeExtCreateConn = 0x2043,
 };
 // IntelBTPatcher sends this fixed address before the first legacy scan, to work around a
 // bluetoothd bug. Lilu panics if a second plugin hooks the same function as IntelBTPatcher,
@@ -39,6 +39,10 @@ struct State {
     bool mtkScanResumed;
     uint32_t extAdvActiveMask;
     ActiveAdvSet extAdvSets[32];
+    // Active LE Initiating (0x200d / 0x2043) state for spec-compliant IRK resolving-list pause/resume on MT7925.
+    bool leConnecting;
+    uint8_t lastConnCmd[64];
+    uint8_t lastConnCmdLen;
 };
 enum : uint16_t { kOpLeScanParams = 0x200b };
 // True once per controller start, before the first legacy scan parameters command.
@@ -195,6 +199,18 @@ inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extend
                 s.mtkScanResumed = false;
             }
         }
+        break;
+    case kOpLeCreateConn:
+    case kOpLeExtCreateConn:
+        if (length >= 4 && length <= sizeof(s.lastConnCmd) && length >= size_t(3 + hci[2])) {
+            s.leConnecting = true;
+            s.lastConnCmdLen = uint8_t(length);
+            for (size_t i = 0; i < length; ++i) s.lastConnCmd[i] = hci[i];
+        }
+        break;
+    case kOpLeCreateConnCancel:
+        s.leConnecting = false;
+        s.lastConnCmdLen = 0;
         break;
     case kOpRemoveSet:
         // A removed set forgets its address too: a set made later with the same handle must not be

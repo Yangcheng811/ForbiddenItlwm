@@ -279,4 +279,80 @@ inline void clearIrkMarkers(IrkMarkerQueue &q) {
     ++q.generation;
 }
 
+// MT7925 strictly enforces Bluetooth Core Spec Vol 4 Part E §7.8.38-40/44/77: resolving-list and address-resolution
+// commands return 0x0C (Command Disallowed) whenever LE Initiating (0x200d / 0x2043, e.g. BTLEServer's background
+// LeConnectionScanLow for paired HID devices) is active. When BTLEAdvFixup temporarily pauses initiating via 0x200e
+// (LE_Create_Connection_Cancel), the controller emits Command Complete (0x200e) followed by LE (Enhanced) Connection
+// Complete with status 0x02 (Unknown Connection Identifier). Neutralizing that synthetic 0x02 event into a harmless
+// 6-byte orphan Command Complete (0x200e) keeps bluetoothd's connection-scan state machine intact while BTLEAdvFixup
+// completes the IRK update and silently resumes the saved 0x200d/0x2043 command.
+enum : uint16_t { kOpIrkCreateConnCancel = 0x200e };
+enum : uint8_t { kIrkEvtLeMeta = 0x3e, kIrkLeSubConnComplete = 0x01, kIrkLeSubEnhConnComplete = 0x0a,
+                 kIrkStatusUnknownConnId = 0x02 };
+static constexpr uint64_t kIrkConnPauseExpiryNs = 500000000ULL;
+
+struct IrkConnPause {
+    bool active;
+    bool waitingCancelStatus;
+    bool suppressConnComplete;
+    int8_t cancelStatus;       // -1 = pending, 0 = paused active initiating, >0 = controller refused (e.g. 0x0c)
+    uint64_t armedNs;
+};
+
+inline void armIrkConnPause(IrkConnPause &p, uint64_t nowNs) {
+    p.active = true;
+    p.waitingCancelStatus = true;
+    p.suppressConnComplete = true;
+    p.cancelStatus = -1;
+    p.armedNs = nowNs;
+}
+
+inline void expireIrkConnPause(IrkConnPause &p, uint64_t nowNs) {
+    if (p.active && nowNs - p.armedNs > kIrkConnPauseExpiryNs)
+        p = IrkConnPause{};
+}
+
+inline bool irkConnPauseWantsEvents(const IrkConnPause &p, uint64_t nowNs) {
+    return p.active && nowNs - p.armedNs <= kIrkConnPauseExpiryNs;
+}
+
+inline size_t handleIrkConnPauseEvent(IrkConnPause &p, uint8_t *event, size_t length, bool *rewrote = nullptr) {
+    if (rewrote)
+        *rewrote = false;
+    if (!p.active || !event || length < 6)
+        return length;
+    if (p.waitingCancelStatus) {
+        const int st = irkCompletionStatus(event, length, kOpIrkCreateConnCancel);
+        if (st >= 0) {
+            p.waitingCancelStatus = false;
+            p.cancelStatus = int8_t(st);
+            if (st != 0) {
+                // Controller wasn't initiating (e.g. 0x0c): no 0x02 Connection Complete event will follow.
+                p.suppressConnComplete = false;
+                p.active = false;
+            } else if (!p.suppressConnComplete) {
+                p.active = false;
+            }
+            return length;
+        }
+    }
+    if (p.suppressConnComplete && event[0] == kIrkEvtLeMeta &&
+        (event[2] == kIrkLeSubConnComplete || event[2] == kIrkLeSubEnhConnComplete) &&
+        event[3] == kIrkStatusUnknownConnId) {
+        event[0] = kEvtCommandComplete;
+        event[1] = 4;
+        event[2] = 1;
+        event[3] = uint8_t(kOpIrkCreateConnCancel & 0xff);
+        event[4] = uint8_t(kOpIrkCreateConnCancel >> 8);
+        event[5] = 0x00;
+        p.suppressConnComplete = false;
+        if (!p.waitingCancelStatus)
+            p.active = false;
+        if (rewrote)
+            *rewrote = true;
+        return 6;
+    }
+    return length;
+}
+
 }  // namespace BTLEAdv

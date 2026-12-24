@@ -45,7 +45,8 @@ static uint32_t irkAdds {}, irkRemoves {}, irkClears {}, irkUnknown {}, irkSkipp
 static uint32_t irkPrivacySent {}, irkResolutionSent {};
 static uint32_t irkMarkers {}, irkMarkersRewritten {}, irkMarkersExpired {};
 static BTLEAdv::IrkMarkerQueue irkQueue {};           // answers owed to bluetoothd, oldest first (under lengthLock)
-static uint32_t irkRefusedSeen {}, irkMissedSeen {};
+static BTLEAdv::IrkConnPause irkConnPause {};         // temporary 0x200e pause around MT7925 IRK ops (under lengthLock)
+static uint32_t irkRefusedSeen {}, irkMissedSeen {}, irkConnPauses {};
 static uint64_t irkMarkerSinceNs {};                   // when the oldest pending one went out
 static bool irkResolutionOn {};                  // LE Set Address Resolution Enable(1) sent since the last reset
 static int32_t irkLastAddStatus = -1, irkLastPrivacyStatus = -1, irkLastResolutionStatus = -1;   // the controller's own answers
@@ -473,9 +474,11 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
     // Address Resolution Enable (0x202d) all fail with 0x0C (Command Disallowed) if LE scanning or extended
     // advertising is active. Snapshot active scan/adv state so we can pause them around the IRK update and
     // restore them immediately afterwards, finishing with the 0x1001 marker in orig_device_request.
-    bool savedExtScan = false, savedLegacyScan = false;
+    bool savedExtScan = false, savedLegacyScan = false, savedConnecting = false;
     uint8_t savedExtScanCmd[9] = {};
     uint8_t savedLegacyScanCmd[5] = {};
+    uint8_t savedConnCmd[64] = {};
+    uint8_t savedConnLen = 0;
     uint32_t savedAdvMask = 0;
     BTLEAdv::ActiveAdvSet savedAdvSets[32] = {};
     if (mtkBt && (t.kind == BTLEAdv::kIrkAdd || t.kind == BTLEAdv::kIrkRemove || t.kind == BTLEAdv::kIrkClear)) {
@@ -490,11 +493,17 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
             savedAdvMask = hciState.extAdvActiveMask;
             if (savedAdvMask)
                 lilu_os_memcpy(savedAdvSets, hciState.extAdvSets, sizeof(savedAdvSets));
+            savedConnecting = hciState.leConnecting && hciState.lastConnCmdLen >= 4 &&
+                              hciState.lastConnCmdLen <= sizeof(savedConnCmd);
+            if (savedConnecting) {
+                savedConnLen = hciState.lastConnCmdLen;
+                lilu_os_memcpy(savedConnCmd, hciState.lastConnCmd, savedConnLen);
+            }
         }
         IOLockUnlock(hciLock);
     }
     const bool wasResolutionOn = __atomic_load_n(&irkResolutionOn, __ATOMIC_RELAXED);
-    const bool mtkPause = mtkBt && (savedExtScan || savedLegacyScan || savedAdvMask != 0);
+    const bool mtkPause = mtkBt && (savedExtScan || savedLegacyScan || savedAdvMask != 0 || savedConnecting);
     // Carry the last real command in bluetoothd's own request so its Command Complete can be rewritten into
     // 0xFCE9's. This caps the burst at <= 3 commands on the first add (0x2027, 0x204e, 0x202d), 2 on later adds
     // (0x2027, 0x204e), and 1 on remove/clear (0x2028/0x2029), avoiding Intel AX201's 3-command EP0 burst limit
@@ -561,7 +570,43 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
     }
     bool fallbackMarker = false;
     if (mtkPause) {
-        // 1. Pause active LE scanning, extended advertising, and address resolution.
+        // 1. Pause active LE initiating (0x200d/0x2043), scanning, extended advertising, and address resolution.
+        bool connPaused = false;
+        if (savedConnecting && lengthLock) {
+            IOSimpleLockLock(lengthLock);
+            BTLEAdv::armIrkConnPause(irkConnPause, nowNanoseconds());
+            IOSimpleLockUnlock(lengthLock);
+            static const uint8_t kCancelConn[3] = {0x0e, 0x20, 0x00};
+            if (sendExtra(that, provider, request, kCancelConn, sizeof(kCancelConn), timeout) == kIOReturnSuccess) {
+                int8_t cancelSt = -1;
+                for (int tries = 0; tries < 10; ++tries) {
+                    IOSleep(2);
+                    IOSimpleLockLock(lengthLock);
+                    BTLEAdv::expireIrkConnPause(irkConnPause, nowNanoseconds());
+                    cancelSt = irkConnPause.cancelStatus;
+                    const bool done = !irkConnPause.active;
+                    IOSimpleLockUnlock(lengthLock);
+                    if (done)
+                        break;
+                }
+                if (cancelSt == 0) {
+                    connPaused = true;
+                    noteHook("BTLEAdvIrkConnPauses", bumpCounter(irkConnPauses));
+                } else if (cancelSt > 0) {
+                    // Controller already finished initiating (0x0c): clear stale leConnecting flag.
+                    IOLockLock(hciLock);
+                    if (hciOwner == that) {
+                        hciState.leConnecting = false;
+                        hciState.lastConnCmdLen = 0;
+                    }
+                    IOLockUnlock(hciLock);
+                }
+            } else {
+                IOSimpleLockLock(lengthLock);
+                irkConnPause = BTLEAdv::IrkConnPause{};
+                IOSimpleLockUnlock(lengthLock);
+            }
+        }
         if (savedExtScan) {
             static const uint8_t kStopExtScan[9] = {0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
             (void)sendExtra(that, provider, request, kStopExtScan, sizeof(kStopExtScan), timeout);
@@ -603,8 +648,8 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
             }
         }
         IOSleep(2);
-        // 3. Re-enable address resolution (unless cleared), then restore extended advertising and scanning
-        // ONLY if bluetoothd still wants them active (re-checked under hciLock to prevent racing 0x2042 0x00).
+        // 3. Re-enable address resolution (unless cleared), then restore extended advertising, scanning, and
+        // initiating ONLY if bluetoothd still wants them active (re-checked under hciLock to prevent races).
         const bool wantResAfter = (t.kind == BTLEAdv::kIrkAdd && sent == kIOReturnSuccess) ||
                                   (wasResolutionOn && t.kind != BTLEAdv::kIrkClear);
         if (wantResAfter) {
@@ -616,7 +661,7 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
         } else if (t.kind == BTLEAdv::kIrkClear) {
             __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
         }
-        bool stillExtScan = false, stillLegacyScan = false;
+        bool stillExtScan = false, stillLegacyScan = false, stillConnecting = false;
         uint32_t stillAdvMask = 0;
         IOLockLock(hciLock);
         if (hciOwner == that) {
@@ -631,6 +676,12 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
                 hciState.mtkScanResumed = true;
             }
             stillAdvMask = savedAdvMask & hciState.extAdvActiveMask;
+            if (connPaused && hciState.leConnecting && hciState.lastConnCmdLen >= 4 &&
+                hciState.lastConnCmdLen <= sizeof(savedConnCmd)) {
+                stillConnecting = true;
+                savedConnLen = hciState.lastConnCmdLen;
+                lilu_os_memcpy(savedConnCmd, hciState.lastConnCmd, savedConnLen);
+            }
         }
         IOLockUnlock(hciLock);
         if (stillAdvMask) {
@@ -659,6 +710,8 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
             (void)sendExtra(that, provider, request, savedExtScanCmd, sizeof(savedExtScanCmd), timeout);
         if (stillLegacyScan)
             (void)sendExtra(that, provider, request, savedLegacyScanCmd, sizeof(savedLegacyScanCmd), timeout);
+        if (stillConnecting)
+            (void)sendExtra(that, provider, request, savedConnCmd, savedConnLen, timeout);
         IOSleep(2);
     } else if (t.kind == BTLEAdv::kIrkAdd) {
         const IOReturn sent = sendExtra(that, provider, request, t.command, t.length, timeout);
@@ -747,7 +800,7 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
                                        IOUSBHostCompletion *completion, uint32_t timeout) {
-    uint8_t hci[32] = {};
+    uint8_t hci[64] = {};
     size_t hciLength = 0;
     // Every USB device comes through here, so only look at Intel or MediaTek Bluetooth controllers.
     // Class requests to the device carry HCI commands; bRequest isn't reliable for this.
@@ -786,6 +839,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             if (lengthLock) {
                 IOSimpleLockLock(lengthLock);
                 BTLEAdv::clearIrkMarkers(irkQueue);
+                irkConnPause = BTLEAdv::IrkConnPause{};
                 irkMarkerSinceNs = 0;
                 IOSimpleLockUnlock(lengthLock);
             }
@@ -823,6 +877,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 lengthState.expired = expired;
                 lengthState.aborts = aborts;
                 BTLEAdv::clearIrkMarkers(irkQueue);
+                irkConnPause = BTLEAdv::IrkConnPause{};
                 irkMarkerSinceNs = 0;
                 IOSimpleLockUnlock(lengthLock);
             }
@@ -1031,8 +1086,9 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     bool look = delayed->lengthWrapped;
     bool checkLength = delayed->lengthWrapped;
     if (!look && status == kIOReturnSuccess && lengthLock) {
+        const uint64_t now = nowNanoseconds();
         IOSimpleLockLock(lengthLock);
-        if (patchIrkList && BTLEAdv::irkWantsEvents(irkQueue))
+        if (patchIrkList && (BTLEAdv::irkWantsEvents(irkQueue) || BTLEAdv::irkConnPauseWantsEvents(irkConnPause, now)))
             look = true;
         if (BTLEAdv::dataLengthPending(lengthState)) {
             look = true;
@@ -1065,29 +1121,35 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             IOSimpleLockLock(lengthLock);
             size_t rewritten = size;
             bool irkRewrote = false;
+            bool connPauseRewrote = false;
             int irkAdd = -1, irkPriv = -1, irkRes = -1;
             uint32_t irkRefused = 0, irkMissed = 0;
             if (patchIrkList) {
-                // Capture controller statuses before rewriteIrkQueueHead overwrites the opcode in place.
-                irkAdd = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolvingAdd);
-                irkPriv = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpPrivacyMode);
-                irkRes = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolutionEnable);
-                if (irkRes > 0)   // refused (e.g. 0x0c while scanning): tried again at the next add
-                    __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
-                if (irkQueue.count) {
-                    // -btleadvirklist: the head slot's final command completion becomes 0xFCE9's, carrying the
-                    // status the controller gave the standard command.
-                    rewritten = BTLEAdv::rewriteIrkQueueHead(irkQueue, event, size, &irkRewrote);
-                    if (irkRewrote)
-                        irkMarkerSinceNs = irkQueue.count ? nowNanoseconds() : 0;
+                const uint64_t now = nowNanoseconds();
+                BTLEAdv::expireIrkConnPause(irkConnPause, now);
+                rewritten = BTLEAdv::handleIrkConnPauseEvent(irkConnPause, event, size, &connPauseRewrote);
+                if (!connPauseRewrote) {
+                    // Capture controller statuses before rewriteIrkQueueHead overwrites the opcode in place.
+                    irkAdd = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolvingAdd);
+                    irkPriv = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpPrivacyMode);
+                    irkRes = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolutionEnable);
+                    if (irkRes > 0)   // refused (e.g. 0x0c while scanning): tried again at the next add
+                        __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+                    if (irkQueue.count) {
+                        // -btleadvirklist: the head slot's final command completion becomes 0xFCE9's, carrying the
+                        // status the controller gave the standard command.
+                        rewritten = BTLEAdv::rewriteIrkQueueHead(irkQueue, event, size, &irkRewrote);
+                        if (irkRewrote)
+                            irkMarkerSinceNs = irkQueue.count ? now : 0;
+                    }
+                    if (!irkRewrote)
+                        (void)BTLEAdv::noteIrkCommandCompletion(irkQueue, event, size);
                 }
-                if (!irkRewrote)
-                    (void)BTLEAdv::noteIrkCommandCompletion(irkQueue, event, size);
                 irkRefused = irkQueue.refused;
                 irkMissed = irkQueue.missed;
             }
             bool enteredStage2 = false;
-            if (!irkRewrote && checkLength)
+            if (!irkRewrote && !connPauseRewrote && checkLength)
                 rewritten = BTLEAdv::rewriteEvent(lengthState, event, size, &enteredStage2);
             IOSimpleLockUnlock(lengthLock);
             if (enteredStage2 && dataLengthCall) {
@@ -1118,10 +1180,10 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             // be claimed when every rewritten byte is really in the buffer: forwarding the original
             // size leaves stale feature bytes behind, which the stack parses as garbage events and
             // bluetoothd takes the parser desync as fatal (reason 607).
-            if (irkRewrote || rewritten != size) {
+            if (irkRewrote || connPauseRewrote || rewritten != size) {
                 if (buffer->writeBytes(0, event, rewritten) == rewritten) {
                     bytesTransferred = uint32_t(rewritten);
-                    if (!irkRewrote)
+                    if (!irkRewrote && !connPauseRewrote)
                         noteHook("BTLEAdvLengthRewrites", bumpCounter(lengthRewrites));
                 } else {
                     noteHook("BTLEAdvLengthFailures", bumpCounter(lengthFailures));

@@ -285,5 +285,22 @@ int main(){
         onCommand(cb, sa, sizeof(sa), true);
         assert(!memcmp(cb.setAddress[2], real2, 6));
     }
+    {   // LE Initiating (0x200d / 0x2043) tracking for MT7925 IRK resolving-list pause/resume.
+        State cs{};
+        uint8_t extConn[45] = {0x43, 0x20, 42, 0x01, 0x03, 0x00};
+        extConn[12] = 0x03; // 1M + 2M PHYs (45 bytes total, as bluetoothd sends for LeConnectionScanLow)
+        extConn[44] = 0x77;
+        onCommand(cs, extConn, sizeof(extConn), true, true);
+        assert(cs.leConnecting && cs.lastConnCmdLen == sizeof(extConn) && cs.lastConnCmd[44] == 0x77);
+        uint8_t cancel[3] = {0x0e, 0x20, 0x00};
+        onCommand(cs, cancel, sizeof(cancel), true, true);
+        assert(!cs.leConnecting && cs.lastConnCmdLen == 0);
+        uint8_t legConn[28] = {0x0d, 0x20, 25, 0x60, 0x00};
+        onCommand(cs, legConn, sizeof(legConn), true, true);
+        assert(cs.leConnecting && cs.lastConnCmdLen == sizeof(legConn));
+        uint8_t rst[3] = {0x03, 0x0c, 0x00};
+        onCommand(cs, rst, sizeof(rst), true, true);
+        assert(!cs.leConnecting && cs.lastConnCmdLen == 0);
+    }
     puts("BTLEAdvFixup HCI decisions: passed (host only)");
 }

@@ -232,6 +232,40 @@ int main() {
                evMark[3] == 0xe9 && evMark[4] == 0xfc && evMark[5] == 0x1f && q.count == 0 && q.refused == 3 &&
                !irkWantsEvents(q));
     }
+    // MT7925 LE Initiating pause/resume around IRK updates (0x200e + synthetic 0x02 LE Connection Complete).
+    {
+        IrkConnPause p {};
+        const uint64_t t0 = 1000000000ULL;
+        bool rew = false;
+        assert(!irkConnPauseWantsEvents(p, t0));
+        // Normal case: 0x200e returns 0x00, followed by LE Enhanced Connection Complete (status=0x02) -> neutralized.
+        armIrkConnPause(p, t0);
+        assert(irkConnPauseWantsEvents(p, t0));
+        uint8_t ccOk[6] = {0x0e, 4, 0x01, 0x0e, 0x20, 0x00};
+        assert(handleIrkConnPauseEvent(p, ccOk, sizeof(ccOk), &rew) == 6 && !rew);
+        assert(p.active && !p.waitingCancelStatus && p.suppressConnComplete && p.cancelStatus == 0);
+        // Real connection (status 0x00) is never suppressed.
+        uint8_t realConn[31] = {0x3e, 29, 0x0a, 0x00, 0x40, 0x00};
+        assert(handleIrkConnPauseEvent(p, realConn, sizeof(realConn), &rew) == 31 && !rew && realConn[0] == 0x3e);
+        // Cancelled connection (status 0x02) becomes a harmless 6-byte orphan 0x200e Command Complete.
+        uint8_t cancelEnh[31] = {0x3e, 29, 0x0a, 0x02, 0x00, 0x00};
+        assert(handleIrkConnPauseEvent(p, cancelEnh, sizeof(cancelEnh), &rew) == 6 && rew);
+        assert(cancelEnh[0] == 0x0e && cancelEnh[1] == 4 && cancelEnh[3] == 0x0e && cancelEnh[4] == 0x20 && cancelEnh[5] == 0x00);
+        assert(!p.active && !p.suppressConnComplete);
+        // Legacy LE Connection Complete (subevent 0x01, status 0x02) before Command Complete (out-of-order) also works.
+        armIrkConnPause(p, t0);
+        uint8_t cancelLeg[19] = {0x3e, 17, 0x01, 0x02, 0x00, 0x00};
+        assert(handleIrkConnPauseEvent(p, cancelLeg, sizeof(cancelLeg), &rew) == 6 && rew && p.active && !p.suppressConnComplete);
+        assert(handleIrkConnPauseEvent(p, ccOk, sizeof(ccOk), &rew) == 6 && !rew && !p.active && p.cancelStatus == 0);
+        // Controller already idle (0x200e returns 0x0c): disarms immediately without suppressing later events.
+        armIrkConnPause(p, t0);
+        uint8_t ccDis[6] = {0x0e, 4, 0x01, 0x0e, 0x20, 0x0c};
+        assert(handleIrkConnPauseEvent(p, ccDis, sizeof(ccDis), &rew) == 6 && !rew && !p.active && p.cancelStatus == 0x0c);
+        // Safety expiry disarms after kIrkConnPauseExpiryNs.
+        armIrkConnPause(p, t0);
+        expireIrkConnPause(p, t0 + kIrkConnPauseExpiryNs + 1);
+        assert(!p.active);
+    }
     puts("BTLEAdvIrk: FCE9 add/remove/clear translation, unknown sub-ops, marker rewrite, controller's answers: passed (host mocks only)");
     return 0;
 }
