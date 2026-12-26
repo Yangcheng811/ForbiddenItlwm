@@ -67,6 +67,28 @@ inline bool same(const uint8_t *a, const uint8_t *b) {
     for (unsigned i = 0; i < 6; ++i) if (a[i] != b[i]) return false;
     return true;
 }
+// Checks whether a macOS IOUSBHostDevice UsbDeviceSignature (VID[2], PID[2], bcdDevice[2],
+// serial[N], bDeviceClass/SubClass/Protocol, followed by 3-byte interface class/subclass/protocol
+// triplets) describes an IAD composite device (0xEF/0x02/0x01) exposing a USB Bluetooth HCI
+// interface (0xE0/0x01/0x01). Prevents non-Bluetooth composite peripherals sharing MediaTek/IMC
+// vendor IDs (e.g. 0x13D3:0x54BF UVC webcams) from matching as Bluetooth controllers and resetting
+// hciOwner / hciState on class control requests.
+inline bool hasBluetoothInterfaceSignature(const uint8_t *sig, size_t length) {
+    if (!sig || length < 12)
+        return false;
+    for (size_t i = 6; i + 6 <= length; ++i) {
+        if (sig[i] != 0xef || sig[i + 1] != 0x02 || sig[i + 2] != 0x01)
+            continue;
+        const size_t tail = length - (i + 3);
+        if (tail < 3 || (tail % 3) != 0)
+            continue;
+        for (size_t j = i + 3; j + 3 <= length; j += 3) {
+            if (sig[j] == 0xe0 && sig[j + 1] == 0x01 && sig[j + 2] == 0x01)
+                return true;
+        }
+    }
+    return false;
+}
 inline void makeRandomStaticAddress(uint8_t out[6], const uint8_t seed[6]) {
     for (unsigned i = 0; i < 6; ++i) out[i] = seed[i];
     // Bluetooth 5.0 Vol 6 Part B §1.3.2.1: two MSBs = 11, lower 46 bits neither all-0 nor all-1.

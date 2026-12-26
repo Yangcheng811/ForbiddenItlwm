@@ -302,5 +302,25 @@ int main(){
         onCommand(cs, rst, sizeof(rst), true, true);
         assert(!cs.leConnecting && cs.lastConnCmdLen == 0);
     }
+    {   // UsbDeviceSignature Bluetooth HCI interface verification (prevents matching 0x13D3 UVC webcams).
+        // Real Foxconn/MediaTek MT7925 Bluetooth (0x0489:0xE111): IAD ef/02/01 + BT HCI e0/01/01.
+        const uint8_t mtkBtSig[] = {0x89,0x04, 0x11,0xe1, 0x00,0x01,
+                                    '0','0','0','0','0','0','0','0','0',
+                                    0xef,0x02,0x01, 0xe0,0x01,0x01};
+        assert(hasBluetoothInterfaceSignature(mtkBtSig, sizeof(mtkBtSig)));
+        // Real AzureWave Integrated Camera (0x13D3:0x54BF): IAD ef/02/01 + UVC 0e/01/00, 0e/02/00.
+        const uint8_t uvcCamSig[] = {0xd3,0x13, 0xbf,0x54, 0x10,0x24,
+                                     'S','N','0','0','0','1',
+                                     0xef,0x02,0x01, 0x0e,0x01,0x00, 0x0e,0x02,0x00};
+        assert(!hasBluetoothInterfaceSignature(uvcCamSig, sizeof(uvcCamSig)));
+        // Multi-interface MediaTek/IMC Bluetooth composite device (BT HCI + extra vendor interface).
+        const uint8_t multiBtSig[] = {0x8d,0x0e, 0x25,0x79, 0x00,0x01,
+                                      0xef,0x02,0x01, 0xe0,0x01,0x01, 0xff,0xff,0xff};
+        assert(hasBluetoothInterfaceSignature(multiBtSig, sizeof(multiBtSig)));
+        // Truncated, unaligned, or null signatures must never match.
+        assert(!hasBluetoothInterfaceSignature(nullptr, 0));
+        assert(!hasBluetoothInterfaceSignature(mtkBtSig, 11));
+        assert(!hasBluetoothInterfaceSignature(mtkBtSig, sizeof(mtkBtSig) - 1));
+    }
     puts("BTLEAdvFixup HCI decisions: passed (host only)");
 }

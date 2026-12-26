@@ -344,7 +344,19 @@ static bool isMediaTekBluetooth(void *that) {
     if (vid == 0x0e8d || vid == 0x13d3) {
         auto *deviceClass = OSDynamicCast(OSNumber, device->getProperty("bDeviceClass"));
         const uint32_t cls = deviceClass ? deviceClass->unsigned32BitValue() : 0;
-        return cls == 0xE0 || cls == 0xEF;
+        if (cls == 0xE0) {
+            auto *sub = OSDynamicCast(OSNumber, device->getProperty("bDeviceSubClass"));
+            auto *proto = OSDynamicCast(OSNumber, device->getProperty("bDeviceProtocol"));
+            return sub && proto && sub->unsigned32BitValue() == 0x01 && proto->unsigned32BitValue() == 0x01;
+        }
+        if (cls == 0xEF) {
+            // Composite IAD devices under 0x0E8D / 0x13D3 include non-Bluetooth peripherals such as
+            // AzureWave/IMC UVC webcams (e.g. 0x13D3:0x54BF). Require a Bluetooth HCI interface
+            // triplet (0xE0/0x01/0x01) in UsbDeviceSignature before matching.
+            auto *sig = OSDynamicCast(OSData, device->getProperty("UsbDeviceSignature"));
+            return sig && BTLEAdv::hasBluetoothInterfaceSignature(
+                              static_cast<const uint8_t *>(sig->getBytesNoCopy()), sig->getLength());
+        }
     }
     return false;
 }
@@ -851,6 +863,10 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
     bool legacyScanAddress = false;
     bool mtkStopExtScanBefore = false;
     bool mtkStopLegacyScanBefore = false;
+    bool mtkResumeExtScanAfter = false;
+    bool mtkResumeLegacyScanAfter = false;
+    uint8_t savedExtScanCmd[9] = {};
+    uint8_t savedLegacyScanCmd[5] = {};
     unsigned remoteReads = 0;
     BTLEAdv::Action action {};
     uint8_t fallbackAddr[6] = {};
@@ -893,6 +909,20 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             } else if (scanOp == BTLEAdv::kOpLeScanParams && (hciState.legacyScanEnabled || hciState.mtkScanResumed)) {
                 mtkStopLegacyScanBefore = true;
                 hciState.mtkScanResumed = false;
+            } else if (scanOp == BTLEAdv::kOpLeRandomAddress) {
+                // Bluetooth Core Spec Vol 4 Part E §7.8.4: LE Set Random Address (0x2005) fails with
+                // 0x0C (STATUS 712) on MT7925 while LE scanning is active (e.g. during RPA rotation).
+                // Pause active scan before 0x2005 and restore it immediately after.
+                if (hciState.extScanEnabled) {
+                    mtkStopExtScanBefore = true;
+                    mtkResumeExtScanAfter = true;
+                    lilu_os_memcpy(savedExtScanCmd, hciState.lastExtScanCmd, sizeof(savedExtScanCmd));
+                }
+                if (hciState.legacyScanEnabled) {
+                    mtkStopLegacyScanBefore = true;
+                    mtkResumeLegacyScanAfter = true;
+                    lilu_os_memcpy(savedLegacyScanCmd, hciState.lastLegacyScanCmd, sizeof(savedLegacyScanCmd));
+                }
             }
         }
         legacyScanAddress = BTLEAdv::wantsLegacyScanAddress(hciState, hci, hciLength);
@@ -972,6 +1002,28 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         noteHook("BTLEAdvFirstRequest", request.bRequest);
     }
     const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
+    if (mtkResumeExtScanAfter || mtkResumeLegacyScanAfter) {
+        IOSleep(2);
+        bool stillExtScan = false, stillLegacyScan = false;
+        IOLockLock(hciLock);
+        if (hciOwner == that) {
+            stillExtScan = mtkResumeExtScanAfter && hciState.extScanEnabled;
+            if (stillExtScan) {
+                lilu_os_memcpy(savedExtScanCmd, hciState.lastExtScanCmd, sizeof(savedExtScanCmd));
+                hciState.mtkScanResumed = true;
+            }
+            stillLegacyScan = mtkResumeLegacyScanAfter && hciState.legacyScanEnabled;
+            if (stillLegacyScan) {
+                lilu_os_memcpy(savedLegacyScanCmd, hciState.lastLegacyScanCmd, sizeof(savedLegacyScanCmd));
+                hciState.mtkScanResumed = true;
+            }
+        }
+        IOLockUnlock(hciLock);
+        if (stillExtScan)
+            (void)sendExtra(that, provider, request, savedExtScanCmd, sizeof(savedExtScanCmd), timeout);
+        if (stillLegacyScan)
+            (void)sendExtra(that, provider, request, savedLegacyScanCmd, sizeof(savedLegacyScanCmd), timeout);
+    }
     if (advLogOn && hciLength >= 3) {
         const uint16_t op = uint16_t(hci[0] | hci[1] << 8);
         if (op == BTLEAdv::kOpLeSetExtAdvParams || op == BTLEAdv::kOpLeSetExtAdvEnable)
